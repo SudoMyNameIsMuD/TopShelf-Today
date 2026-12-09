@@ -1,0 +1,7 @@
+# Calendar
+
+`CalendarCredentialStore` keeps app-specific passwords in the local, non-synchronizing device Keychain, accessible after first unlock on that device only. `password(for:)` throws when the credential is missing. Never put passwords in `CalendarAccount`, app group storage, or logs.
+
+`CalDAVClient.discover` discovers collections; `events` fetches selected collections only, with an exclusive upper time bound and a maximum range of 366 days. Both require the account email and its app-specific password. Collection IDs are absolute HTTPS URLs. Only Apple's `caldav.icloud.com` and numbered `pN-caldav.icloud.com` hosts are permitted, including redirects. On HTTP 429 the client throws `CalDAVError.rateLimited(retryAfter:)`, with an optional delay in seconds; callers must defer retries accordingly.
+
+The read-only client requests server-expanded occurrences; unexpanded recurrence rules, exception lists, and range exceptions fail rather than being presented incorrectly. A server must honor CalDAV expansion: an isolated detached exception is indistinguishable from an expanded occurrence. Floating date-times, unknown timezone identifiers, embedded VTIMEZONE definitions, and duration-based events are rejected. DATE values are represented at the viewer's local start of day; the server query includes a two-day margin and results are filtered to the requested interval. Date-times support UTC and system-recognized TZIDs, including DST. The client does not modify calendars or events.
