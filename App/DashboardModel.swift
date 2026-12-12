@@ -9,7 +9,7 @@ final class DashboardModel: ObservableObject {
   @Published var showTopShelfDetails = false {
     didSet {
       guard !loading else { return }
-      do { try SnapshotStore().clear() } catch { notice = error.localizedDescription }
+      do { try snapshotStore().clear() } catch { notice = error.localizedDescription }
       settingsChanged()
     }
   }
@@ -23,8 +23,15 @@ final class DashboardModel: ObservableObject {
   @Published private(set) var weatherError: String?
   @Published private(set) var refreshing = false
   @Published private(set) var notice: String?
+  @Published private(set) var todayEvents: [SnapshotEvent] = []
+  @Published private(set) var agendaTransitionDates: [Date] = []
 
   private var eventsByAccount: [UUID: [AgendaEvent]] = [:]
+  private var agendaEvents: [SnapshotEvent] = []
+  private var agendaNeedsRebuild = true
+  private var cacheNeedsWrite = false
+  private var previewNeedsPublish = true
+  private var lastPreviewPublishedAt: Date?
   private var updatedByAccount: [UUID: Date] = [:]
   private var accountErrors: [UUID: String] = [:]
   private var colorOverrides: [String: String] = [:]
@@ -34,13 +41,43 @@ final class DashboardModel: ObservableObject {
   private var lastWeatherAttempt: Date?
   private var calendarRetryAfter: [UUID: Date] = [:]
   private var weatherRetryAfter: Date?
+  private var weatherRetryPlaceID: String?
   private var lastDay = Calendar.autoupdatingCurrent.startOfDay(for: .now)
   private var lastTimeZone = TimeZone.autoupdatingCurrent.identifier
+  private var lastRefreshDay: Date?
+  private var lastRefreshTimeZone: String?
   private var loading = true
   private var started = false
   private var refreshAgain = false
   private let credentials = CalendarCredentialStore()
   private let location = LocationService()
+  private let fetchWeather: (WeatherPlace) async throws -> WeatherSnapshot
+  private let now: () -> Date
+  private let defaults: UserDefaults
+  private let cacheURL: URL
+  private let snapshotStore: () throws -> SnapshotStore
+  private let notifyTopShelf: () -> Void
+
+  init(
+    fetchWeather: @escaping (WeatherPlace) async throws -> WeatherSnapshot = {
+      try await OpenMeteoService().weather(for: $0)
+    },
+    now: @escaping () -> Date = Date.init,
+    defaults: UserDefaults = .standard,
+    cacheURL: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("private-dashboard.json"),
+    snapshotStore: @escaping () throws -> SnapshotStore = { try SnapshotStore() },
+    notifyTopShelf: @escaping () -> Void = { TVTopShelfContentProvider.topShelfContentDidChange() }
+  ) {
+    self.fetchWeather = fetchWeather
+    self.now = now
+    self.defaults = defaults
+    self.cacheURL = cacheURL
+    self.snapshotStore = snapshotStore
+    self.notifyTopShelf = notifyTopShelf
+    load()
+    updateAgenda(at: now())
+  }
 
   private struct SavedState: Codable {
     let clockStyle: ClockStyle
@@ -59,15 +96,9 @@ final class DashboardModel: ObservableObject {
     let weather: WeatherSnapshot?
   }
 
-  private var cacheURL: URL {
-    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("private-dashboard.json")
-  }
-
   func start() async {
     guard !started else { return }
     started = true
-    load()
     await refresh(force: true)
     if place == nil {
       do { try await useDeviceLocation() } catch {
@@ -99,12 +130,15 @@ final class DashboardModel: ObservableObject {
     calendars.values.joined().contains(where: \.isSelected)
   }
 
-  func todayEvents(at date: Date) -> [SnapshotEvent] {
-    let values = demo ? sampleEvents(on: date) : normalizedEvents()
-    return values.filter { $0.overlaps(date) }.sorted {
-      if $0.isAllDay != $1.isAllDay { return $0.isAllDay }
-      return $0.start < $1.start
-    }
+  func updateDay(at date: Date) {
+    let calendar = Calendar.autoupdatingCurrent
+    guard
+      calendar.startOfDay(for: date) != lastDay
+        || TimeZone.autoupdatingCurrent.identifier != lastTimeZone
+    else { return }
+    updateAgenda(at: date)
+    previewNeedsPublish = true
+    flushChanges()
   }
 
   func refresh(force: Bool) async {
@@ -114,18 +148,22 @@ final class DashboardModel: ObservableObject {
     }
     refreshing = true
     defer {
+      updateCalendarStatus()
+      updateAgenda(at: now())
+      flushChanges()
       refreshing = false
       if refreshAgain {
         refreshAgain = false
         Task { await refresh(force: true) }
       }
     }
-    let now = Date()
+    let now = now()
     let day = Calendar.autoupdatingCurrent.startOfDay(for: now)
     let zone = TimeZone.autoupdatingCurrent.identifier
-    let dayChanged = day != lastDay || zone != lastTimeZone
-    lastDay = day
-    lastTimeZone = zone
+    let dayChanged = day != lastRefreshDay || zone != lastRefreshTimeZone
+    lastRefreshDay = day
+    lastRefreshTimeZone = zone
+    if dayChanged { previewNeedsPublish = true }
 
     if !demo
       && (force || dayChanged || now.timeIntervalSince(lastCalendarAttempt ?? .distantPast) >= 300)
@@ -145,7 +183,10 @@ final class DashboardModel: ObservableObject {
             calendars: (calendars[account.id] ?? []).filter(\.isSelected), from: day, to: end)
           guard accounts.contains(where: { $0.id == account.id }) else { continue }
           eventsByAccount[account.id] = values
-          updatedByAccount[account.id] = .now
+          updatedByAccount[account.id] = self.now()
+          agendaNeedsRebuild = true
+          cacheNeedsWrite = true
+          previewNeedsPublish = true
           accountErrors[account.id] = nil
           calendarRetryAfter[account.id] = nil
         } catch {
@@ -161,7 +202,7 @@ final class DashboardModel: ObservableObject {
             } else {
               requestedDelay = nil
             }
-            calendarRetryAfter[account.id] = Date().addingTimeInterval(
+            calendarRetryAfter[account.id] = self.now().addingTimeInterval(
               max(300, requestedDelay ?? 300))
           }
         }
@@ -172,31 +213,34 @@ final class DashboardModel: ObservableObject {
     {
       lastWeatherAttempt = now
       do {
-        let result = try await OpenMeteoService().weather(for: place)
+        let result = try await fetchWeather(place)
         if self.place?.id == place.id {
           weather = result
           weatherError = nil
           weatherRetryAfter = nil
+          weatherRetryPlaceID = nil
+          cacheNeedsWrite = true
+          previewNeedsPublish = true
         }
       } catch {
         if Task.isCancelled {
           lastWeatherAttempt = nil
           return
         }
-        weatherError =
-          "Weather unavailable; cached data may be stale. \(error.localizedDescription)"
         let requestedDelay: TimeInterval?
         if case WeatherServiceError.rateLimited(let retryAfter) = error {
           requestedDelay = retryAfter
+          weatherRetryPlaceID = nil
         } else {
+          guard self.place?.id == place.id else { return }
           requestedDelay = nil
+          weatherRetryPlaceID = place.id
         }
-        weatherRetryAfter = Date().addingTimeInterval(max(900, requestedDelay ?? 900))
+        weatherRetryAfter = self.now().addingTimeInterval(max(900, requestedDelay ?? 900))
+        weatherError =
+          "Weather unavailable; cached data may be stale. \(error.localizedDescription)"
       }
     }
-    updateCalendarStatus()
-    persistCache()
-    publish()
   }
 
   func connect(email: String, password: String) async throws {
@@ -218,11 +262,11 @@ final class DashboardModel: ObservableObject {
 
   func remove(_ account: CalendarAccount) throws {
     // Clear shared content first so a failed removal cannot leave a private image accessible.
-    do { try SnapshotStore().clear() } catch SnapshotStoreError.groupUnavailable {
+    do { try snapshotStore().clear() } catch SnapshotStoreError.groupUnavailable {
       notice =
         "Shared storage is unavailable; tvOS may retain its previous preview until it reloads."
     }
-    TVTopShelfContentProvider.topShelfContentDidChange()
+    notifyTopShelf()
     if FileManager.default.fileExists(atPath: cacheURL.path) {
       try FileManager.default.removeItem(at: cacheURL)
     }
@@ -235,9 +279,12 @@ final class DashboardModel: ObservableObject {
     calendarRetryAfter[account.id] = nil
     colorOverrides = colorOverrides.filter { !$0.key.hasPrefix(account.id.uuidString + "|") }
     saveSettings()
-    persistCache()
+    cacheNeedsWrite = true
+    agendaNeedsRebuild = true
+    previewNeedsPublish = true
     updateCalendarStatus()
-    publish()
+    updateAgenda(at: now())
+    flushChanges()
   }
 
   func isSelected(_ id: String, account: UUID) -> Bool {
@@ -273,14 +320,51 @@ final class DashboardModel: ObservableObject {
   func selectPlace(_ value: WeatherPlace) async {
     place = value
     weather = nil
-    if let retryAfter = weatherRetryAfter, retryAfter > .now {
+    cacheNeedsWrite = true
+    previewNeedsPublish = true
+    if let retryPlaceID = weatherRetryPlaceID, retryPlaceID != value.id {
+      weatherRetryAfter = nil
+      weatherRetryPlaceID = nil
+    }
+    if let retryAfter = weatherRetryAfter, retryAfter > now() {
       weatherError =
         "Weather retry scheduled after \(retryAfter.formatted(date: .omitted, time: .shortened))."
     } else {
       weatherError = nil
     }
     saveSettings()
+    flushChanges()
     await refresh(force: true)
+  }
+
+  private func updateAgenda(at date: Date) {
+    let calendar = Calendar.autoupdatingCurrent
+    let day = calendar.startOfDay(for: date)
+    let zone = TimeZone.autoupdatingCurrent.identifier
+    let dayChanged = day != lastDay || zone != lastTimeZone
+    guard agendaNeedsRebuild || dayChanged else { return }
+    lastDay = day
+    lastTimeZone = zone
+    agendaEvents = demo ? sampleEvents(on: date) : normalizedEvents()
+    todayEvents = agendaEvents.filter { $0.overlaps(date, calendar: calendar) }.sorted {
+      if $0.isAllDay != $1.isAllDay { return $0.isAllDay }
+      return $0.start < $1.start
+    }
+    agendaTransitionDates =
+      ([date] + todayEvents.flatMap { [$0.start, $0.end] }
+      + [calendar.date(byAdding: .day, value: 1, to: day)].compactMap { $0 }).sorted()
+    agendaNeedsRebuild = false
+  }
+
+  private func flushChanges() {
+    if cacheNeedsWrite, persistCache() { cacheNeedsWrite = false }
+    if previewNeedsPublish || now().timeIntervalSince(lastPreviewPublishedAt ?? .distantPast) >= 300
+    {
+      if publish() {
+        previewNeedsPublish = false
+        lastPreviewPublishedAt = now()
+      }
+    }
   }
 
   private func normalizedEvents() -> [SnapshotEvent] {
@@ -298,6 +382,8 @@ final class DashboardModel: ObservableObject {
   }
 
   private func updateCalendarStatus() {
+    let previousStatus = calendarStatus
+    defer { if calendarStatus != previousStatus { previewNeedsPublish = true } }
     if demo {
       calendarStatus = "Sample activities — not your calendar."
     } else if !accountErrors.isEmpty {
@@ -315,9 +401,12 @@ final class DashboardModel: ObservableObject {
 
   private func settingsChanged() {
     guard !loading else { return }
+    agendaNeedsRebuild = true
+    updateAgenda(at: now())
+    previewNeedsPublish = true
     updateCalendarStatus()
     saveSettings()
-    publish()
+    flushChanges()
   }
 
   private func saveSettings() {
@@ -326,13 +415,13 @@ final class DashboardModel: ObservableObject {
         clockStyle: clockStyle, fahrenheit: fahrenheit,
         showTopShelfDetails: showTopShelfDetails, demo: demo, accounts: accounts,
         calendars: calendars, colors: colorOverrides, place: place)
-      UserDefaults.standard.set(try JSONEncoder().encode(value), forKey: "settings-v1")
+      defaults.set(try JSONEncoder().encode(value), forKey: "settings-v1")
     } catch { notice = "Could not save settings: \(error.localizedDescription)" }
   }
 
   private func load() {
     defer { loading = false }
-    if let data = UserDefaults.standard.data(forKey: "settings-v1") {
+    if let data = defaults.data(forKey: "settings-v1") {
       do {
         let state = try JSONDecoder().decode(SavedState.self, from: data)
         clockStyle = state.clockStyle
@@ -355,19 +444,23 @@ final class DashboardModel: ObservableObject {
     }
   }
 
-  private func persistCache() {
+  private func persistCache() -> Bool {
     do {
       let value = CalendarCache(
         events: eventsByAccount, updated: updatedByAccount, weather: weather)
       try JSONEncoder().encode(value).write(
         to: cacheURL, options: [.atomic, .completeFileProtectionUnlessOpen])
-    } catch { notice = "Could not save cached data: \(error.localizedDescription)" }
+      return true
+    } catch {
+      notice = "Could not save cached data: \(error.localizedDescription)"
+      return false
+    }
   }
 
-  private func publish() {
+  private func publish() -> Bool {
     let snapshot = DashboardSnapshot(
-      generatedAt: .now, clockStyle: clockStyle, fahrenheit: fahrenheit,
-      events: demo ? sampleEvents(on: .now) : normalizedEvents(),
+      generatedAt: now(), clockStyle: clockStyle, fahrenheit: fahrenheit,
+      events: agendaEvents,
       weather: weather.map {
         SnapshotWeather(
           location: $0.locationName, temperatureCelsius: $0.temperatureCelsius,
@@ -380,11 +473,13 @@ final class DashboardModel: ObservableObject {
         : demo ? "Sample activities" : "Calendar snapshot",
       isDemo: demo)
     do {
-      try SnapshotStore().write(snapshot.protectingPrivacy(showDetails: showTopShelfDetails))
-      TVTopShelfContentProvider.topShelfContentDidChange()
+      try snapshotStore().write(snapshot.protectingPrivacy(showDetails: showTopShelfDetails))
+      notifyTopShelf()
+      return true
     } catch {
       notice = error.localizedDescription
       SnapshotStore.logger.error("Could not publish Top Shelf snapshot.")
+      return false
     }
   }
 

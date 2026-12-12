@@ -10,6 +10,9 @@
   <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
     <Testables>
       <TestableReference skipped="NO">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A00000000000000000000070" BuildableName="DashboardModelTests.xctest" BlueprintName="DashboardModelTests" ReferencedContainer="container:TopShelfToday.xcodeproj"/>
+      </TestableReference>
+      <TestableReference skipped="NO">
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A00000000000000000000050" BuildableName="DashboardUITests.xctest" BlueprintName="DashboardUITests" ReferencedContainer="container:TopShelfToday.xcodeproj"/>
       </TestableReference>
     </Testables>

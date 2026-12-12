@@ -8,6 +8,8 @@ iCloud calendars, and a timestamped Apple TV Top Shelf preview.
 Open [TopShelfToday.xcodeproj](TopShelfToday.xcodeproj) in Xcode 16 or newer.
 Select the **TopShelfToday** scheme and an Apple TV simulator or device.
 The project has no third-party package dependencies.
+The app's asset catalog includes calendar-and-weather Home Screen artwork at
+standard and Retina sizes, plus the large App Store icon.
 
 Unsigned compile checks (no paid services or account access):
 
@@ -68,6 +70,12 @@ variation. No membership, API subscription, or paid quota is purchased by this a
   promised.
   Refresh requests are coalesced, and failed requests back off rather than
   allowing repeated manual actions to hammer a provider.
+- Idle refresh checks do not rewrite unchanged cache files. Top Shelf snapshots
+  update when their data/settings change, or at a separate five-minute cadence
+  while the app is open; tvOS still controls when those updates are displayed.
+- The normalized daily agenda is cached until calendar data, relevant settings,
+  the local day, or the time zone changes. Only the clock ticks every second;
+  activity states update at event boundaries and the agenda rolls over at midnight.
 
 ## Weather
 
@@ -123,11 +131,12 @@ its previously fetched activities with an error/stale warning. See
 ## Top Shelf
 
 Move the app to the Home Screen's top row/Dock and select it. Its inset preview
-opens the dashboard when selected.
+shows today's calendar and local weather, without a clock, and opens the dashboard
+when selected. The live clock remains available inside the app.
 
-Top Shelf is an image snapshot, **not an always-running clock or widget**.
-The preview identifies its capture time, the clock's snapshot-time meaning,
-and weather/calendar fetch times. tvOS decides when to reload it. There are no
+Top Shelf is an image snapshot, **not an always-running widget**.
+The preview identifies its capture time and weather/calendar fetch times.
+tvOS decides when to reload it. There are no
 guaranteed refresh intervals while the main app is closed, and no credentials
 are shared with the extension. Open the dashboard for fresh data.
 
@@ -148,7 +157,9 @@ setup preview and a logged error where applicable.
 ## Validation and release boundaries
 
 Automated core tests use synthetic events and mocked network responses, including
-CalDAV discovery/REPORT fixtures. The UI smoke test opens Settings, changes the
+CalDAV discovery/REPORT fixtures. The Xcode scheme also runs model regression
+tests for stale weather responses, provider rate limits, unchanged cache files,
+preview cadence, and agenda invalidation. The UI smoke test opens Settings, changes the
 clock with the remote, and returns to the dashboard. The app has also been
 launched on a tvOS 26 simulator, including snapshot rendering in the extension's
 shared App Group. Unsigned device builds verify the physical architecture.

@@ -77,11 +77,6 @@ private struct ShelfPreview: View {
   var body: some View {
     HStack(spacing: 44) {
       if let snapshot {
-        VStack {
-          ClockView(date: snapshot.generatedAt, style: snapshot.clockStyle, showsSeconds: false)
-            .frame(width: 340, height: 340)
-          Text("Clock at snapshot time").font(.caption)
-        }
         VStack(alignment: .leading, spacing: 16) {
           Text(snapshot.isDemo ? "Today · Sample activities" : "Today").font(.largeTitle.bold())
           Text("Snapshot \(snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened))")
@@ -120,8 +115,8 @@ private struct ShelfPreview: View {
       } else {
         VStack(alignment: .leading, spacing: 24) {
           Text("TopShelf Today").font(.largeTitle.bold())
-          Text("Open the app to set up your clock, local weather, and private calendars.")
-          Text("Top Shelf displays timestamped snapshots, not a live clock.").font(.headline)
+          Text("Open the app to set up your local weather and private calendars.")
+          Text("Top Shelf displays timestamped weather and calendar snapshots.").font(.headline)
         }
       }
     }

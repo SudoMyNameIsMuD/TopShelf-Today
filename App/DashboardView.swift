@@ -4,7 +4,7 @@ struct DashboardView: View {
   @ObservedObject var model: DashboardModel
 
   var body: some View {
-    TimelineView(.periodic(from: .now, by: 1)) { context in
+    TimelineView(.explicit(model.agendaTransitionDates)) { context in
       VStack(alignment: .leading, spacing: 28) {
         HStack {
           VStack(alignment: .leading, spacing: 8) {
@@ -27,10 +27,7 @@ struct DashboardView: View {
         }
         HStack(alignment: .top, spacing: 44) {
           VStack(spacing: 20) {
-            ClockView(date: context.date, style: model.clockStyle)
-              .frame(height: 440)
-            Text(context.date, format: .dateTime.hour().minute())
-              .font(.title.monospacedDigit())
+            LiveClockView(style: model.clockStyle)
             weather
           }.frame(maxWidth: .infinity)
           VStack(alignment: .leading, spacing: 16) {
@@ -38,7 +35,7 @@ struct DashboardView: View {
             Text(model.calendarStatus).font(.caption).foregroundStyle(.secondary)
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 18) {
-                let events = model.todayEvents(at: context.date)
+                let events = model.todayEvents
                 if events.isEmpty {
                   Text(
                     model.hasSelectedCalendars
@@ -67,6 +64,7 @@ struct DashboardView: View {
           startPoint: .topLeading, endPoint: .bottomTrailing
         ).ignoresSafeArea()
       }
+      .onChange(of: context.date, initial: true) { _, date in model.updateDay(at: date) }
     }
     .sheet(isPresented: $model.settingsPresented) { SettingsView(model: model) }
   }
@@ -94,6 +92,21 @@ struct DashboardView: View {
   }
 }
 
+private struct LiveClockView: View {
+  let style: ClockStyle
+
+  var body: some View {
+    TimelineView(.periodic(from: .now, by: 1)) { context in
+      VStack(spacing: 20) {
+        ClockView(date: context.date, style: style)
+          .frame(height: 440)
+        Text(context.date, format: .dateTime.hour().minute())
+          .font(.title.monospacedDigit())
+      }
+    }
+  }
+}
+
 private struct EventRow: View {
   let event: SnapshotEvent
   let now: Date
@@ -115,8 +128,8 @@ private struct EventRow: View {
       }
       Spacer()
       if !event.isAllDay {
-        Text(event.end < now ? "Done" : event.start <= now ? "Now" : "")
-          .foregroundStyle(event.end < now ? Color.secondary : Color.green)
+        Text(event.end <= now ? "Done" : event.start <= now ? "Now" : "")
+          .foregroundStyle(event.end <= now ? Color.secondary : Color.green)
       }
     }
     .padding(20)
